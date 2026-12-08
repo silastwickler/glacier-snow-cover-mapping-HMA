@@ -11,6 +11,10 @@ import ee
 import geedim as gd
 import requests
 from shapely.geometry import MultiLineString, LineString, Point
+from shapely.geometry import mapping
+from shapely.ops import unary_union
+from rasterio.features import geometry_mask
+from rasterio.enums import Resampling
 import os
 import xarray as xr
 import numpy as np
@@ -22,11 +26,14 @@ import matplotlib.pyplot as plt
 import matplotlib
 from tqdm.auto import tqdm
 from sklearn.exceptions import NotFittedError
+from scipy.ndimage import label, binary_dilation
 import PIL
 import io
 import wxee as wx
 import rasterio as rio
 import datetime
+import warnings
+from rioxarray.exceptions import NoDataInBounds
 
 
 def convert_wgs_to_utm(lon: float, lat: float):
@@ -359,7 +366,7 @@ def LScloudpercent(image, ROI):
 
 
 def query_gee_for_imagery(aoi_utm, dataset, start_date, end_date, start_month, end_month, mask_clouds, max_cloud_cover,
-                          percent_aoi_coverage, im_download, out_path, run_pipeline, dataset_dict, site_name,
+                          percent_aoi_coverage, im_download, out_path, run_pipeline, dataset_dict, site_name, centerlines,
                           im_classified_path, scs_path, dem, clf, feature_cols, figures_out_path,
                           plot_results, verbose, delineate_snowline=False):
     """
@@ -637,7 +644,7 @@ def query_gee_for_imagery(aoi_utm, dataset, start_date, end_date, start_month, e
             
             if run_pipeline:
                 # -----Run classification pipeline
-                apply_classification_pipeline(im_xr, dataset_dict, dataset, site_name, im_classified_path,
+                apply_classification_pipeline(im_xr, dataset_dict, dataset, site_name, centerlines, im_classified_path,
                                               scs_path, aoi_utm, dem, epsg_utm, clf, feature_cols,
                                               figures_out_path, plot_results, verbose, delineate_snowline=delineate_snowline)
             else:
@@ -648,7 +655,7 @@ def query_gee_for_imagery(aoi_utm, dataset, start_date, end_date, start_month, e
 
 def query_gee_for_imagery_yearly(aoi_utm, dataset, start_date, end_date, start_month, end_month, mask_clouds, max_cloud_cover,
                                  percent_aoi_coverage, im_download, out_path, run_pipeline=False, dataset_dict=None,
-                                 site_name=None, im_classified_path=None, scs_path=None, dem=None,
+                                 site_name=None, centerlines=None, im_classified_path=None, scs_path=None, dem=None,
                                  clf=None, feature_cols=None, figures_out_path=None, plot_results=None, verbose=False, delineate_snowline=False):
     # -----Define date ranges for querying imagery
     # Convert start_date and end_date to pandas Timestamps
@@ -681,7 +688,7 @@ def query_gee_for_imagery_yearly(aoi_utm, dataset, start_date, end_date, start_m
             print(date_range[0], date_range[1])
         im_list += query_gee_for_imagery(aoi_utm, dataset, date_range[0], date_range[1], start_month, end_month,
                                          mask_clouds, max_cloud_cover, percent_aoi_coverage, im_download, out_path, run_pipeline,
-                                         dataset_dict, site_name, im_classified_path, scs_path, dem, clf,
+                                         dataset_dict, site_name, centerlines, im_classified_path, scs_path, dem, clf,
                                          feature_cols, figures_out_path, plot_results, verbose, delineate_snowline)
 
     print('Done!')
@@ -803,8 +810,14 @@ def classify_image(im_xr, clf, feature_cols, aoi, dataset_dict, dataset, im_clas
     # -----Crop image to the AOI and remove time dimension
     # Create dummy band for AOI masking comparison
     im_xr['aoi_mask'] = (['y', 'x'], np.ones(np.shape(im_xr[dataset_dict[dataset]['RGB_bands'][0]].data[0])))
-    im_aoi = im_xr.rio.clip(aoi.geometry, im_xr.rio.crs).isel(time=0)
-
+    
+    #Ensure there is data within the bounds
+    try:
+        im_aoi = im_xr.rio.clip(aoi.geometry, im_xr.rio.crs).isel(time=0)
+    except NoDataInBounds as exc:
+        warnings.warn(f"No raster pixels found within AOI ({exc})", RuntimeWarning, stacklevel=2)
+        return None
+    
     # -----Prepare image for classification
     # find indices of real numbers (no NaNs allowed in classification)
     ix = [np.where((np.isfinite(im_aoi[band].data) & ~np.isnan(im_aoi[band].data)), True, False)
@@ -850,6 +863,27 @@ def classify_image(im_xr, clf, feature_cols, aoi, dataset_dict, dataset, im_clas
             print("Error occurred in classification:", str(e))
         return 'N/A'
 
+    #-------Convert Shadowed Snow to Ice if the cluster does not touch any Snow
+    # original = im_classified.copy()
+
+    # # Treat diagonally touching shadowed-snow pixels as one cluster.
+    # structure = np.ones((3, 3), dtype=bool)
+    # clusters, n_clusters = label(original == 2, structure=structure)
+    
+    # n_changed = 0
+    # for cluster_id in range(1, n_clusters + 1):
+    #     cluster = clusters == cluster_id
+    
+    #     # One-pixel border around this cluster; includes diagonal contact.
+    #     border = binary_dilation(cluster, structure=structure) & ~cluster
+    
+    #     if not np.any(border & (original == 1)):
+    #         im_classified[cluster] = 3
+    #         n_changed += 1
+    
+    # if verbose:
+    #     print(f"Changed {n_changed} of {n_clusters} shadowed-snow clusters to ice")
+
     # -----Convert numpy.array to xarray.Dataset
     # create xarray DataSet
     im_classified_xr = xr.Dataset(data_vars=dict(classified=(['y', 'x'], im_classified)),
@@ -890,7 +924,7 @@ def classify_image(im_xr, clf, feature_cols, aoi, dataset_dict, dataset, im_clas
 
 
 def calculate_snow_cover_stats(dataset_dict, dataset, im_date, im_xr=None, im_classified=None, dem=None, aoi=None, 
-                               site_name='', delineate_snowline=False, scs_fn=None, out_path=None, figures_out_path=None, 
+                               site_name='', centerlines=None, delineate_snowline=False, scs_fn=None, out_path=None, figures_out_path=None, 
                                plot_results=False, verbose=True):
     """
     Calculate snow cover statistics, including the area of each image class, the snowline altitude, the transient AAR, 
@@ -953,141 +987,193 @@ def calculate_snow_cover_stats(dataset_dict, dataset, im_date, im_xr=None, im_cl
     snow_area = len(np.ravel(im_classified.classified.data[im_classified.classified.data <= 2])) * (dx ** 2)
     ice_area = len(np.ravel(im_classified.classified.data[im_classified.classified.data == 3])) * (dx ** 2)
     rock_area = len(np.ravel(im_classified.classified.data[im_classified.classified.data == 4])) * (dx ** 2)
-    water_area = len(np.ravel(im_classified.classified.data[im_classified.classified.data == 5])) * (dx ** 2)
+    debris_area = len(np.ravel(im_classified.classified.data[im_classified.classified.data == 5])) * (dx ** 2)
+    water_area = len(np.ravel(im_classified.classified.data[im_classified.classified.data == 6])) * (dx ** 2)
+    cloud_area = len(np.ravel(im_classified.classified.data[im_classified.classified.data == 7])) * (dx ** 2)
     glacier_area = ice_area + snow_area
+    all_area = glacier_area + rock_area + debris_area + water_area + cloud_area
 
-    # -----Calculate transient accumulation area ratio (AAR)
-    aar = snow_area / glacier_area    
-
-    # -----Calculate the snow line altitude (SLA) from the AAR and the DEM
-    dem_clip = dem.rio.clip(aoi.geometry, aoi.crs)
-    dem_clip = xr.where(dem_clip < 3e38, dem_clip, np.nan)
-    elevations = np.ravel(dem_clip.elevation.data)
-    sla_from_aar = np.nanquantile(elevations, 1 - aar)
-
-    # -----Compile results in dataframe
-    scs_df = pd.DataFrame({'RGIId': [site_name],
-                           'source': [dataset],
-                           'HorizontalCRS': [f'EPSG:{im_classified.rio.crs.to_epsg()}'],
-                           'VerticalCRS': ['EPSG:5773'],
-                           'snow_area_m2': [snow_area],
-                           'ice_area_m2': [ice_area],
-                           'rock_area_m2': [rock_area],
-                           'water_area_m2': [water_area],
-                           'glacier_area_m2': [glacier_area],
-                           'transient_AAR': [aar],
-                           'SLA_m': [sla_from_aar],
-                           })
-    
-    # -----Delineate snowline
-    if delineate_snowline:
-        snowlines_coords_x, snowlines_coords_y, snowline_elevs = delineate_snowline_from_image(im_classified, aoi, dem, ds_dict)
-        scs_df['snowlines_coords_X'] = snowlines_coords_x
-        scs_df['snowlines_coords_Y'] = snowlines_coords_y
-        scs_df['snowline_elevs_m'] = [snowline_elevs]
-
-    # -----Save snowline df to file
-    # reduce memory storage of dataframe
-    scs_df = reduce_memory_usage(scs_df, verbose=False)
-    # save using user-specified file extension
-    if 'pkl' in scs_fn:
-        scs_df.to_pickle(os.path.join(out_path, scs_fn))
+    #Secondary cloud filter for glacial area
+    clouded_glacier_percent = (cloud_area/all_area)*100
+    if clouded_glacier_percent >= 15:
         if verbose:
-            print('Snowline saved to file: ' + os.path.join(out_path, scs_fn))
-    elif 'csv' in scs_fn:
-        scs_df.to_csv(os.path.join(out_path, scs_fn), index=False)
-        if verbose:
-            print('Snowline saved to file: ' + os.path.join(out_path, scs_fn))
+            print(f'Image contains too many cloudy pixels with {clouded_glacier_percent:.1f}% cloud cover, skipping snowline statistics')
     else:
-        print('Please specify snowline_fn with extension .pkl or .csv. Exiting...')
-        return 'N/A'
-
-    # -----Plot results
-    if plot_results:
-        fig, ax = plt.subplots(1, 2, figsize=(14, 6))
-        # define x and y limits
-        xmin, xmax = aoi.geometry[0].buffer(100).bounds[0] / 1e3, aoi.geometry[0].buffer(100).bounds[2] / 1e3
-        ymin, ymax = aoi.geometry[0].buffer(100).bounds[1] / 1e3, aoi.geometry[0].buffer(100).bounds[3] / 1e3
-        # define colors for plotting
-        colors = list(dataset_dict['classified_image']['class_colors'].values())
-        cmp = matplotlib.colors.ListedColormap(colors)
-        # RGB image
-        if im_xr is None:  # query GEE for image thumbnail if im_xr=None
-            image_thumbnail, bounds = query_gee_for_image_thumbnail(dataset, im_dt, aoi)
-            ax[0].imshow(image_thumbnail,
-                         extent=(bounds[0] / 1e3, bounds[2] / 1e3, bounds[1] / 1e3, bounds[3] / 1e3))
-        else:
-            im_xr = im_xr.isel(time=0)
-            ax[0].imshow(np.dstack([im_xr[dataset_dict[dataset]['RGB_bands'][0]].values,
-                                    im_xr[dataset_dict[dataset]['RGB_bands'][1]].values,
-                                    im_xr[dataset_dict[dataset]['RGB_bands'][2]].values]),
-                         extent=(np.min(im_xr.x.data) / 1e3, np.max(im_xr.x.data) / 1e3,
-                                 np.min(im_xr.y.data) / 1e3, np.max(im_xr.y.data) / 1e3))
-        # Fix so that it will work regardless of class size
-        bounds = np.arange(0.5, len(colors) + 1.5, 1)   # [0.5, 1.5, ..., 7.5] for 7 classes
-        norm = matplotlib.colors.BoundaryNorm(bounds, cmp.N)
+        # -----Calculate transient accumulation area ratio (AAR)
+        aar = snow_area / glacier_area    
+    
+        # -----Calculate the snow line altitude (SLA) from the AAR and the DEM
+        dem_clip = dem.rio.clip(aoi.geometry, aoi.crs)
+        dem_clip = xr.where(dem_clip < 3e38, dem_clip, np.nan)
+        elevations = np.ravel(dem_clip.elevation.data)
+        sla_from_aar = np.nanquantile(elevations, 1 - aar)
+    
+        # -----Compile results in dataframe
+        scs_df = pd.DataFrame({'RGIId': [site_name],
+                               'source': [dataset],
+                               'HorizontalCRS': [f'EPSG:{im_classified.rio.crs.to_epsg()}'],
+                               'VerticalCRS': ['EPSG:5773'],
+                               'snow_area_m2': [snow_area],
+                               'ice_area_m2': [ice_area],
+                               'rock_area_m2': [rock_area],
+                               'debris_area_m2': [debris_area],
+                               'water_area_m2': [water_area],
+                               'cloud_area_m2': [cloud_area],
+                               'glacier_area_m2': [glacier_area],
+                               'transient_AAR': [aar],
+                               'SLA_m': [sla_from_aar],
+                               })
         
-        ax[1].imshow(im_classified['classified'].data, cmap=cmp, norm=norm,
-                     extent=(np.min(im_classified.x.data) / 1e3, np.max(im_classified.x.data) / 1e3,
-                     np.min(im_classified.y.data) / 1e3, np.max(im_classified.y.data) / 1e3))
-        # snowline coordinates
+        # -----Delineate snowline
         if delineate_snowline:
-            if (len(snowlines_coords_x) > 0):
-                ax[0].plot(np.divide(snowlines_coords_x, 1e3), np.divide(snowlines_coords_y, 1e3),
-                        '.', color='#f768a1', markersize=2)
-                ax[1].plot(np.divide(snowlines_coords_x, 1e3), np.divide(snowlines_coords_y, 1e3),
-                        '.', color='#f768a1', markersize=2)
-                ax[0].scatter(0, 0, color='#f768a1', s=30, label='Snowline estimate')
-                ax[1].scatter(0, 0, color='#f768a1', s=30, label='Snowline estimate')
-        # plot dummy points for legend
-        ax[1].scatter(0, 0, color=colors[0], s=30, marker='s', label='Snow')
-        ax[1].scatter(0, 0, color=colors[1], s=30, marker='s', label='Shadowed snow')
-        ax[1].scatter(0, 0, color=colors[2], s=30, marker='s', label='Ice')
-        ax[1].scatter(0, 0, color=colors[3], s=30, marker='s', label='Debris')
-        ax[1].scatter(0, 0, color=colors[4], s=30, marker='s', label='Rock')
-        ax[1].scatter(0, 0, color=colors[5], s=30, marker='s', label='Water')
-        ax[1].scatter(0, 0, color=colors[6], s=30, marker='s', label='Cloud')
-        ax[0].set_ylabel('Northing [km]')
-        ax[0].set_xlabel('Easting [km]')
-        ax[1].set_xlabel('Easting [km]')
-        # AOI
-        if type(aoi.geometry[0].boundary) == MultiLineString:
-            for ii, geom in enumerate(aoi.geometry[0].boundary.geoms):
-                if ii > 0:
-                    label = '_nolegend_'
-                else:
-                    label = 'AOI'
-                ax[0].plot(np.divide(geom.coords.xy[0], 1e3),
-                           np.divide(geom.coords.xy[1], 1e3), '-k', linewidth=1, label=label)
-                ax[1].plot(np.divide(geom.coords.xy[0], 1e3),
-                           np.divide(geom.coords.xy[1], 1e3), '-k', linewidth=1, label=label)
-        elif type(aoi.geometry[0].boundary) == LineString:
-            ax[0].plot(np.divide(aoi.geometry[0].boundary.coords.xy[0], 1e3),
-                       np.divide(aoi.geometry[0].boundary.coords.xy[1], 1e3), '-k', linewidth=1, label='AOI')
-            ax[1].plot(np.divide(aoi.geometry[0].boundary.coords.xy[0], 1e3),
-                       np.divide(aoi.geometry[0].boundary.coords.xy[1], 1e3), '-k', linewidth=1, label='AOI')
-        # reset x and y limits
-        ax[0].set_xlim(xmin, xmax)
-        ax[0].set_ylim(ymin, ymax)
-        ax[1].set_xlim(xmin, xmax)
-        ax[1].set_ylim(ymin, ymax)
-        # add legend
-        handles, labels = ax[1].get_legend_handles_labels()
-        fig.legend(handles, labels, loc='lower center', ncols=len(labels))
-        # determine figure title and file name
-        title = im_date + ' ' + site_name + ' ' + dataset + ' snow cover'
-        fig.suptitle(title)
-        fig.tight_layout()
-        # save figure
-        fig_fn = os.path.join(figures_out_path, title.replace(' ', '_').replace('-','') + '.png')
-        fig.savefig(fig_fn, dpi=300, facecolor='white', edgecolor='none')
-        if verbose:
-            print('Figure saved to file:' + fig_fn)
+            #snowlines_coords_x, snowlines_coords_y, sla_stats = delineate_snowline_from_image(im_classified, aoi, dem, ds_dict, dataset, im_date, site_name, centerlines, 
+                                                                                            #figures_out_path,plot_results)
+            im_classified, snowlines_coords_x, snowlines_coords_y, snowline_elevs, sla_stats = delineate_snowline_from_image(im_classified, aoi, dem, ds_dict, dataset, 
+                                                                                                                             im_date, site_name, centerlines, 
+                                                                                                                             figures_out_path,plot_results)
+            
+            scs_df['snowlines_coords_X'] = snowlines_coords_x
+            scs_df['snowlines_coords_Y'] = snowlines_coords_y
+            scs_df['snowline_elevs_m'] = [snowline_elevs]
+            scs_df['snowline_m'] = sla_stats['SLA_m']
+            scs_df['snowline_lower_bound_m'] = sla_stats['SLA_lower_bound_m']
+            scs_df['snowline_upper_bound_m'] = sla_stats['SLA_upper_bound_m']
+            scs_df['snowline_type'] = sla_stats['snowline_kind']
+            
+            # x, y = sla_stats['x'], sla_stats['y']
+            # centerline_cols = {
+            #     'is_main': sla_stats['is_main'],
+            #     'segment_id': sla_stats['segment_id'],
+            #     'snowline_m': sla_stats['snowline_elevation_m'],
+            #     'crossing_x': sla_stats['x'],
+            #     'crossing_y': sla_stats['y'],
+            #     'centerline_m': sla_stats['centerline_distance_m'],
+            # }
+        
+            # lengths = {key: len(value) for key, value in centerline_cols.items()}
+            # if len(set(lengths.values())) != 1:
+            #     raise ValueError(f'Centerline result lengths do not match: {lengths}')
+        
+            # centerline_df = pd.DataFrame(centerline_cols)
+        
+            # # Repeat the glacier/image-wide values once for each centerline.
+            # scs_df = pd.concat(
+            #     [
+            #         pd.concat([scs_df] * len(centerline_df), ignore_index=True),
+            #         centerline_df.reset_index(drop=True),
+            #     ],
+            #     axis=1,
+            # )
+            
+    
+        # -----Save snowline df to file
+        # reduce memory storage of dataframe
+        scs_df = reduce_memory_usage(scs_df, verbose=False)
+        # save using user-specified file extension
+        if 'pkl' in scs_fn:
+            scs_df.to_pickle(os.path.join(out_path, scs_fn))
+            if verbose:
+                print('Snowline saved to file: ' + os.path.join(out_path, scs_fn))
+        elif 'csv' in scs_fn:
+            scs_df.to_csv(os.path.join(out_path, scs_fn), index=False)
+            if verbose:
+                print('Snowline saved to file: ' + os.path.join(out_path, scs_fn))
+        else:
+            print('Please specify snowline_fn with extension .pkl or .csv. Exiting...')
+            return 'N/A'
+    
+        # -----Plot results
+        if plot_results:
+            fig, ax = plt.subplots(1, 2, figsize=(14, 6))
+            # define x and y limits
+            xmin, xmax = aoi.geometry[0].buffer(100).bounds[0] / 1e3, aoi.geometry[0].buffer(100).bounds[2] / 1e3
+            ymin, ymax = aoi.geometry[0].buffer(100).bounds[1] / 1e3, aoi.geometry[0].buffer(100).bounds[3] / 1e3
+            # define colors for plotting
+            colors = list(dataset_dict['classified_image']['class_colors'].values())
+            cmp = matplotlib.colors.ListedColormap(colors)
+            # RGB image
+            if im_xr is None:  # query GEE for image thumbnail if im_xr=None
+                image_thumbnail, bounds = query_gee_for_image_thumbnail(dataset, im_dt, aoi)
+                ax[0].imshow(image_thumbnail,
+                             extent=(bounds[0] / 1e3, bounds[2] / 1e3, bounds[1] / 1e3, bounds[3] / 1e3))
+            else:
+                im_xr = im_xr.isel(time=0)
+                ax[0].imshow(np.dstack([im_xr[dataset_dict[dataset]['RGB_bands'][0]].values,
+                                        im_xr[dataset_dict[dataset]['RGB_bands'][1]].values,
+                                        im_xr[dataset_dict[dataset]['RGB_bands'][2]].values]),
+                             extent=(np.min(im_xr.x.data) / 1e3, np.max(im_xr.x.data) / 1e3,
+                                     np.min(im_xr.y.data) / 1e3, np.max(im_xr.y.data) / 1e3))
+            # Fix so that it will work regardless of class size
+            bounds = np.arange(0.5, len(colors) + 1.5, 1)   # [0.5, 1.5, ..., 7.5] for 7 classes
+            norm = matplotlib.colors.BoundaryNorm(bounds, cmp.N)
+            
+            ax[1].imshow(im_classified['classified'].data, cmap=cmp, norm=norm,
+                         extent=(np.min(im_classified.x.data) / 1e3, np.max(im_classified.x.data) / 1e3,
+                         np.min(im_classified.y.data) / 1e3, np.max(im_classified.y.data) / 1e3))
+            # snowline coordinates
+            if delineate_snowline:
+                if (len(snowlines_coords_x) > 0):
+                    ax[0].plot(np.divide(snowlines_coords_x, 1e3), np.divide(snowlines_coords_y, 1e3),
+                            '.', color='#f768a1', markersize=2)
+                    ax[1].plot(np.divide(snowlines_coords_x, 1e3), np.divide(snowlines_coords_y, 1e3),
+                            '.', color='#f768a1', markersize=2)
+                    ax[0].scatter(0, 0, color='#f768a1', s=30, label='Snowline estimate')
+                    ax[1].scatter(0, 0, color='#f768a1', s=30, label='Snowline estimate')
+                    # ax[0].plot(np.divide(x, 1e3), np.divide(y, 1e3),
+                    #         '*', color='#f0cf16', markersize=4)
+                    # ax[1].plot(np.divide(x, 1e3), np.divide(y, 1e3),
+                    #         '*', color='#f0cf16', markersize=4)
+                    # ax[0].scatter(0, 0, color='#f0cf16', s=30, label='Centerline Intersection')
+                    # ax[1].scatter(0, 0, color='#f0cf16', s=30, label='Centerline Intersection')
+            # plot dummy points for legend
+            ax[1].scatter(0, 0, color=colors[0], s=30, marker='s', label='Snow')
+            ax[1].scatter(0, 0, color=colors[1], s=30, marker='s', label='Shadowed snow')
+            ax[1].scatter(0, 0, color=colors[2], s=30, marker='s', label='Ice')
+            ax[1].scatter(0, 0, color=colors[3], s=30, marker='s', label='Debris')
+            #ax[1].scatter(0, 0, color=colors[4], s=30, marker='s', label='Rock')
+            #ax[1].scatter(0, 0, color=colors[5], s=30, marker='s', label='Water')
+            ax[1].scatter(0, 0, color=colors[6], s=30, marker='s', label='Cloud')
+            ax[0].set_ylabel('Northing [km]')
+            ax[0].set_xlabel('Easting [km]')
+            ax[1].set_xlabel('Easting [km]')
+            # AOI
+            if type(aoi.geometry[0].boundary) == MultiLineString:
+                for ii, geom in enumerate(aoi.geometry[0].boundary.geoms):
+                    if ii > 0:
+                        label = '_nolegend_'
+                    else:
+                        label = 'AOI'
+                    ax[0].plot(np.divide(geom.coords.xy[0], 1e3),
+                               np.divide(geom.coords.xy[1], 1e3), '-k', linewidth=1, label=label)
+                    ax[1].plot(np.divide(geom.coords.xy[0], 1e3),
+                               np.divide(geom.coords.xy[1], 1e3), '-k', linewidth=1, label=label)
+            elif type(aoi.geometry[0].boundary) == LineString:
+                ax[0].plot(np.divide(aoi.geometry[0].boundary.coords.xy[0], 1e3),
+                           np.divide(aoi.geometry[0].boundary.coords.xy[1], 1e3), '-k', linewidth=1, label='AOI')
+                ax[1].plot(np.divide(aoi.geometry[0].boundary.coords.xy[0], 1e3),
+                           np.divide(aoi.geometry[0].boundary.coords.xy[1], 1e3), '-k', linewidth=1, label='AOI')
+            # reset x and y limits
+            ax[0].set_xlim(xmin, xmax)
+            ax[0].set_ylim(ymin, ymax)
+            ax[1].set_xlim(xmin, xmax)
+            ax[1].set_ylim(ymin, ymax)
+            # add legend
+            handles, labels = ax[1].get_legend_handles_labels()
+            fig.legend(handles, labels, loc='lower center', ncols=len(labels))
+            # determine figure title and file name
+            title = im_date + ' ' + site_name + ' ' + dataset + ' snow cover'
+            fig.suptitle(title)
+            fig.tight_layout()
+            # save figure
+            fig_fn = os.path.join(figures_out_path, title.replace(' ', '_').replace('-','') + '.png')
+            fig.savefig(fig_fn, dpi=300, facecolor='white', edgecolor='none')
+            if verbose:
+                print('Figure saved to file:' + fig_fn)
+    
+        return scs_df
 
-    return scs_df
 
-
-def delineate_snowline_from_image(im_classified, aoi, dem, ds_dict):
+def delineate_snowline_from_image(im_classified, aoi, dem, ds_dict, dataset, im_date, site_name, centerlines, figures_out_path, plot_results):
     """
     Delineate the seasonal snowline in classified images. Snowlines will likely not be detected in images with nearly
     all or no snow.
@@ -1115,6 +1201,36 @@ def delineate_snowline_from_image(im_classified, aoi, dem, ds_dict):
         surface elevation at each snowline coordinate
     """
 
+    """
+    def crossing_points(geometry, spacing):
+        '''Return crossing points, including samples along coincident overlaps.'''
+        if geometry.is_empty:
+            return []
+    
+        if geometry.geom_type == 'Point':
+            return [geometry]
+    
+        if geometry.geom_type == 'MultiPoint':
+            return list(geometry.geoms)
+    
+        if geometry.geom_type in ('LineString', 'LinearRing'):
+            # The snowline and centerline coincide over a stretch.
+            # Sample that stretch so we can retain its highest DEM elevation.
+            distances = np.linspace(
+                0, geometry.length,
+                max(2, int(np.ceil(geometry.length / spacing)) + 1)
+            )
+            return [geometry.interpolate(distance) for distance in distances]
+    
+        if hasattr(geometry, 'geoms'):
+            return [
+                point
+                for part in geometry.geoms
+                for point in crossing_points(part, spacing)
+            ]
+    
+        return []
+
     # -----Create no data mask
     no_data_mask = xr.where(np.isnan(im_classified), 1, 0).classified.data
     # dilate by 30 m
@@ -1133,8 +1249,15 @@ def delineate_snowline_from_image(im_classified, aoi, dem, ds_dict):
     im_classified['elevation'] = (('y', 'x'), dem_aoi_interp.elevation.data)
 
     # -----Determine snow covered elevations
-    all_elev = np.ravel(dem_aoi_interp.elevation.data)
-    all_elev = all_elev[~np.isnan(all_elev)]  # remove NaNs
+    #Don't includ clouds for valid elevations
+    valid_elev = (
+        im_classified.no_data_mask
+        & im_classified.classified.isin([1, 2, 3, 4, 5, 6])
+        & np.isfinite(im_classified.elevation)
+    )
+    
+    all_elev = im_classified.elevation.where(valid_elev).values
+    all_elev = all_elev[np.isfinite(all_elev)]
     snow_est_elev = np.ravel(im_classified.where((im_classified.classified <= 2))
                              .where(im_classified.classified != -9999).elevation.data)
     snow_est_elev = snow_est_elev[~np.isnan(snow_est_elev)]  # remove NaNs
@@ -1175,7 +1298,8 @@ def delineate_snowline_from_image(im_classified, aoi, dem, ds_dict):
 
     # -----Delineate snow lines
     # create binary snow matrix
-    im_binary = xr.where(im_classified_adj > 2, 1, 0).classified.data
+    snow_free = im_classified_adj.classified.isin([3, 4, 5, 6])
+    im_binary = snow_free.to_numpy().astype(np.uint8)
     # fill holes in binary image (0s within 1s = 1)
     im_binary_no_holes = binary_fill_holes(im_binary)
     # find contours at a constant value of 0.5 (between 0 and 1)
@@ -1236,7 +1360,7 @@ def delineate_snowline_from_image(im_classified, aoi, dem, ds_dict):
     if np.all(np.isnan(snowline_elevs)) and (np.nanmedian(hist_snow_est_elev_norm) > 0.5):
         snowline_elevs = np.nanmin(np.ravel(im_classified.elevation.data))
 
-    # -----Reformat coords as list
+    #-----Reformat coords as list
     if type(snowline) == LineString:
         snowlines_coords_x = [list(snowline.coords.xy[0])]
         snowlines_coords_y = [list(snowline.coords.xy[1])]
@@ -1244,7 +1368,359 @@ def delineate_snowline_from_image(im_classified, aoi, dem, ds_dict):
         snowlines_coords_x = [[]]
         snowlines_coords_y = [[]]
 
-    return snowlines_coords_x, snowlines_coords_y, snowline_elevs
+    # Coordinates returned by your snowline-delineation code.
+    # Each inner X/Y pair must describe ONE ordered, continuous snowline.
+    snowline_geometries = []
+    for xs, ys in zip(snowlines_coords_x, snowlines_coords_y):
+        if len(xs) != len(ys):
+            raise ValueError('Snowline X and Y coordinate lengths differ')
+    
+        coords = [
+            (float(x), float(y))
+            for x, y in zip(xs, ys)
+            if np.isfinite(x) and np.isfinite(y)
+        ]
+        if len(coords) >= 2:
+            snowline_geometries.append(LineString(coords))
+    
+    records = []
+    spacing = ds_dict['resolution_m'] / 2
+    
+    # centerlines must already be filtered to this glacier and reprojected
+    # to the CRS of snowlines_coords_x/y and im_classified.
+    for _, branch in centerlines.iterrows():
+        candidates = []
+    
+        for snowline in snowline_geometries:
+            intersection = branch.geometry.intersection(snowline)
+    
+            for point in crossing_points(intersection, spacing):
+                valid = bool(
+                    im_classified['no_data_mask']
+                    .sel(x=point.x, y=point.y, method='nearest')
+                    .item()
+                )
+                if not valid:
+                    continue
+    
+                elevation = float(
+                    im_classified['elevation']
+                    .interp(x=point.x, y=point.y)
+                    .item()
+                )
+                if np.isfinite(elevation):
+                    candidates.append((elevation, point))
+    
+        if candidates:
+            # One result per centerline: its highest-elevation crossing.
+            elevation, point = max(candidates, key=lambda item: item[0])
+            records.append({
+                'segment_id': branch['segment_id'],
+                'is_main': branch['is_main'],
+                'x': point.x,
+                'y': point.y,
+                'snowline_elevation_m': elevation,
+                'centerline_distance_m': branch.geometry.project(point),
+            })
+
+        results = pd.DataFrame(records)
+        
+
+    if not results.empty:
+        # Each RGI glacier can have multiple centerline segments, only keep the maximum.
+        results = (
+            results.sort_values(
+                'snowline_elevation_m',
+                ascending=False
+            )
+            .drop_duplicates(subset=['segment_id'], keep='first')
+            .sort_values(['segment_id'])
+            .reset_index(drop=True)
+        )
+
+    return snowlines_coords_x, snowlines_coords_y, results
+    
+    """
+    # -----Create no data mask
+    no_data_mask = xr.where(np.isnan(im_classified), 1, 0).classified.data
+    # dilate by 30 m
+    iterations = int(30 / ds_dict['resolution_m'])  # number of pixels equal to 30 m
+    dilated_mask = binary_dilation(no_data_mask, iterations=iterations)
+    no_data_mask = np.logical_not(dilated_mask)
+    # add no_data_mask variable classified image
+    im_classified = im_classified.assign(no_data_mask=(["y", "x"], no_data_mask))
+
+    # -----Clip DEM to AOI and interpolate to classified image coordinates
+    dem_aoi = dem.rio.clip(aoi.geometry, aoi.crs)
+    dem_aoi = xr.where(dem_aoi < 3e38, dem_aoi, np.nan)
+    dem_aoi_interp = dem_aoi.interp(x=im_classified.x.data, y=im_classified.y.data, method='linear')
+    dem_aoi_interp = xr.where(dem_aoi_interp < 3e38, dem_aoi_interp, np.nan)
+    # add elevation as a band to classified image for convenience
+    im_classified['elevation'] = (('y', 'x'), dem_aoi_interp.elevation.data)
+
+    # -----Determine snow covered elevations
+    classified = im_classified["classified"]
+    classes = np.asarray(classified.data)
+    elev = np.asarray(im_classified["elevation"].data, dtype=float)
+
+    image_crs = classified.rio.crs
+    if image_crs is None or not image_crs.is_projected:
+        raise ValueError("Classified image must have a projected CRS in meters.")
+    if dem.rio.crs != image_crs:
+        raise ValueError(
+            "Reproject the DEM to the classified image CRS before interpolating it."
+        )
+
+    aoi_geom = unary_union(aoi.to_crs(image_crs).geometry)
+    if aoi_geom.geom_type not in ("Polygon", "MultiPolygon"):
+        raise ValueError("aoi must be a glacier polygon, not an outline LineString.")
+    aoi_area_m2 = aoi_geom.area
+
+    in_aoi = geometry_mask(
+        [mapping(aoi_geom)],
+        out_shape=classes.shape,
+        transform=classified.rio.transform(),
+        invert=True,
+    )
+
+    valid_dem = in_aoi & np.isfinite(elev) & (elev < 3e38)
+    valid_class = np.isfinite(classes) & (classes != -9999)
+
+    # Exclude pixels close to no-data gaps, using the mask created above.
+    #Only use just snow for original snowline and disregard shadowed snow until later
+    snow = valid_dem & valid_class & np.isin(classes, [1])
+    snow_free = valid_dem & valid_class & np.isin(classes, [3, 4, 5, 6])
+    observed = snow | snow_free
+    cloud = valid_dem & valid_class & np.isin(classes, [7])
+    
+
+    sla = sla_lower = sla_upper = np.nan
+    snowline_kind = "no_data"
+
+    if valid_dem.any() and observed.any():
+        dem_values = elev[valid_dem]
+
+        if not snow.any():
+            #Edge case: no snowline
+            sla = float(np.max(dem_values))
+            snowline_kind = "maximum_point"
+
+        elif snow.sum() / observed.sum() >= 0.95:
+            #Edge case: whole glacier is snow
+            sla = float(np.min(dem_values))
+            snowline_kind = "minimum_point"
+
+        else:
+            sla = float(np.percentile(elev[snow], 5))
+            snowline_kind = "snowline"
+
+            pixel_area_m2 = ds_dict['resolution_m']
+
+            # Estimate SLA upper and lower bounds:
+            #   - Upper bound: use the SNOW-FREE AREA ABOVE the SLA to sample the DEM
+            #   - Lower bound: use the SNOW-COVERED AREA BELOW the SLA to sample the DEM
+            n_dem = dem_values.size
+            
+            below_sla = valid_dem & (elev < sla)
+            snow_free_above = snow_free & valid_dem & (elev > sla)
+            snow_below = snow & below_sla
+            
+            p_dem = 100.0 * np.count_nonzero(below_sla) / n_dem
+            p_upper = p_dem + 100.0 * np.count_nonzero(snow_free_above) / n_dem
+            p_lower = p_dem - 100.0 * np.count_nonzero(snow_below) / n_dem
+            
+            sla_upper = float(np.percentile(dem_values, np.clip(p_upper, 0, 100)))
+            sla_lower = float(np.percentile(dem_values, np.clip(p_lower, 0, 100)))
+
+
+    # -----Reclassify pixels using the original calculated SLA
+    classes_updated = classes.copy()
+
+    if np.isfinite(sla):
+        # Shadowed snow below the SLA becomes ice.
+        shadow_above_sla = (
+            valid_dem & valid_class
+            & (classes_updated == 2)
+            & (elev < sla)
+        )
+        classes_updated[shadow_above_sla] = 3
+
+        # If >=75% of observed pixels above the 50th percentile of snow elevation in a 10 m elevation band are snow, convert the other observed classes to snow.
+        bin_width_m = 10
+        min_pixels_per_band = 10  # avoids treating a 1-pixel band as 100% snow
+
+        elevation_threshold = np.percentile(elev[snow], 50)
+
+        # Classes 1–6 form the denominator; exclude cloud and no-data.
+        eligible = (
+            valid_dem & valid_class
+            & np.isin(classes_updated, [1, 2, 3, 4, 5, 6])
+        )
+        #Use snow and shadowed snow for calculation
+        snow_for_fraction = np.isin(classes_updated, [1, 2])
+        band_ids = np.floor(elev / bin_width_m).astype(
+            np.int64, copy=False
+        ) if np.isfinite(elev).all() else None
+
+        # Assign band IDs only at valid elevations (avoids casting NaN).
+        band_ids = np.zeros(elev.shape, dtype=np.int64)
+        band_ids[eligible] = np.floor(
+            elev[eligible] / bin_width_m
+        ).astype(np.int64)
+
+        for band_id in np.unique(band_ids[eligible]):
+            in_band = eligible & (band_ids == band_id)
+            n_pixels = np.count_nonzero(in_band)
+            snow_fraction = (
+                np.count_nonzero(in_band & snow_for_fraction) / n_pixels
+                if n_pixels > 0 else 0
+            )    
+            # Only reclassify bands above the 75th elevation percentile
+            band_elevation = np.mean(elev[in_band])
+            if (
+                n_pixels >= min_pixels_per_band
+                and snow_fraction >= 0.75
+                and band_elevation >= elevation_threshold
+            ):
+    
+                to_snow = in_band & np.isin(classes_updated, [3, 4, 5, 6])
+                classes_updated[to_snow] = 1
+
+    # Update the xarray classification while retaining its coordinates/attrs.
+    im_classified["classified"] = classified.copy(data=classes_updated)
+    classes = classes_updated
+
+    #Update SLA calculations
+    if not snow.any():
+            #Edge case: no snowline
+            sla = float(np.max(dem_values))
+            snowline_kind = "maximum_point"
+
+    elif snow.sum() / observed.sum() >= 0.95:
+        #Edge case: whole glacier is snow
+        sla = float(np.min(dem_values))
+        snowline_kind = "minimum_point"
+
+    else:
+        sla = float(np.percentile(elev[snow], 5))
+        snowline_kind = "snowline"
+
+        # Estimate SLA upper and lower bounds:
+        #   - Upper bound: use the SNOW-FREE AREA ABOVE the SLA to sample the DEM
+        #   - Lower bound: use the SNOW-COVERED AREA BELOW the SLA to sample the DEM
+        n_dem = dem_values.size
+            
+        below_sla = valid_dem & (elev < sla)
+        snow_free_above = snow_free & valid_dem & (elev > sla)
+        snow_below = snow & below_sla
+            
+        p_dem = 100.0 * np.count_nonzero(below_sla) / n_dem
+        p_upper = p_dem + 100.0 * np.count_nonzero(snow_free_above) / n_dem
+        p_lower = p_dem - 100.0 * np.count_nonzero(snow_below) / n_dem
+            
+        sla_upper = float(np.percentile(dem_values, np.clip(p_upper, 0, 100)))
+        sla_lower = float(np.percentile(dem_values, np.clip(p_lower, 0, 100)))
+
+    # Rebuild masks for any subsequent area or histogram calculations.
+    snow = valid_dem & valid_class & np.isin(classes, [1, 2])
+    snow_free = valid_dem & valid_class & np.isin(classes, [3, 4, 5, 6])
+    observed = snow | snow_free
+
+    snow_elev = elev[snow]
+    all_elev = elev[observed]
+    
+    
+    if plot_results:
+
+        #Plotting Histograms
+    
+        if snow_elev.size == 0:
+            print("No snow pixels with valid DEM elevations to plot.")
+        else:
+            bin_width_m = 20
+            lo = np.floor(all_elev.min() / bin_width_m) * bin_width_m
+            hi = np.ceil(all_elev.max() / bin_width_m) * bin_width_m
+            bins = np.arange(lo, hi + 2 * bin_width_m, bin_width_m)
+        
+            fig, ax = plt.subplots(figsize=(8, 5))
+
+            ax.hist(
+                all_elev, bins=bins, edgecolor = 'k', color = 'grey', alpha=0.6,
+                label=f"All elevations (n={all_elev.size:,})"
+            )
+            
+            ax.hist(
+                snow_elev, bins=bins, edgecolor = 'k', alpha=0.6,
+                label=f"Snow elevations (n={snow_elev.size:,})"
+            )
+        
+            for value, color, label in [
+                (sla, "black", "Snow 5th percentile / SLA"),
+                (sla_upper, "red", "SLA upper bound"),
+                (sla_lower, "darkred", "SLA lower bound"),
+            ]:
+                if np.isfinite(value):
+                    ax.axvline(
+                        value, color=color, linestyle="--", linewidth=2,
+                        label=f"{label}: {value:.1f} m"
+                    )
+        
+            ax.set(
+                xlabel="DEM elevation (m)",
+                ylabel="Pixel count",
+                title="Snow-covered pixel elevations",
+            )
+            ax.legend()
+            fig.tight_layout()
+
+            # save figure
+            title = im_date + ' ' + site_name + ' ' + dataset + ' elevation histogram'
+            fig_fn = os.path.join(figures_out_path, title.replace(' ', '_').replace('-','') + '.png')
+            fig.savefig(fig_fn, dpi=300, facecolor='white', edgecolor='none')
+            plt.close()
+
+    # -----Find DEM pixels at the calculated SLA
+    all_x, all_y, snowline_elevs = [], [], []
+    
+    if np.isfinite(sla):
+        # Tolerance for DEM elevation since the percentile might fall between DEM values
+        elevation_tolerance_m = 1.0
+
+        # Minimum/maximum edge cases are values taken directly from the DEM,
+        # so match those exactly.
+        if snowline_kind in ("minimum_point", "maximum_point"):
+            elevation_tolerance_m = 0.0
+
+        at_sla = valid_dem & np.isclose(
+            elev, sla, atol=elevation_tolerance_m, rtol=0
+        )
+
+        rows, cols = np.where(at_sla)
+        x_coords = np.asarray(im_classified.x.data)
+        y_coords = np.asarray(im_classified.y.data)
+
+        all_x = x_coords[cols].astype(float).tolist()
+        all_y = y_coords[rows].astype(float).tolist()
+        snowline_elevs = elev[rows, cols].astype(float).tolist()
+
+    # Preserve the format expected by your one-row DataFrame assignment
+    # and np.divide(...) dot-marker plotting calls.
+    snowlines_coords_x = [all_x]
+    snowlines_coords_y = [all_y]
+
+
+    sla_stats = {
+        "SLA_m": round(sla) if np.isfinite(sla) else np.nan,
+        "SLA_upper_bound_m": (
+            round(sla_upper) if np.isfinite(sla_upper) else np.nan
+        ),
+        "SLA_lower_bound_m": (
+            round(sla_lower) if np.isfinite(sla_lower) else np.nan
+        ),
+        "snowline_kind": snowline_kind,
+    }
+
+    return im_classified, snowlines_coords_x, snowlines_coords_y, snowline_elevs, sla_stats
 
 
 def calculate_aoi_coverage(im_xr, aoi_gdf):
@@ -1280,7 +1756,7 @@ def calculate_aoi_coverage(im_xr, aoi_gdf):
     return percent_coverage
 
 
-def apply_classification_pipeline(im_xr, dataset_dict, dataset, site_name, im_classified_path, scs_path,
+def apply_classification_pipeline(im_xr, dataset_dict, dataset, site_name, centerlines, im_classified_path, scs_path,
                                   aoi_utm, dem, epsg_utm, clf, feature_cols, figures_out_path,
                                   plot_results, verbose, delineate_snowline=False):
     """
@@ -1332,6 +1808,8 @@ def apply_classification_pipeline(im_xr, dataset_dict, dataset, site_name, im_cl
         # classify image
         im_classified = classify_image(im_xr, clf, feature_cols, aoi_utm,
                                        dataset_dict, dataset, im_classified_fn, im_classified_path, verbose)
+        if im_classified is None:
+            return
         if type(im_classified) == str:  # skip if error in classification
             return
 
@@ -1350,7 +1828,7 @@ def apply_classification_pipeline(im_xr, dataset_dict, dataset, site_name, im_cl
 
         # Calculate snow cover stats
         scs_df = calculate_snow_cover_stats(dataset_dict, dataset, im_date, im_xr, im_classified, dem, aoi_utm, 
-                                            site_name, delineate_snowline, scs_fn, scs_path, 
+                                            site_name, centerlines, delineate_snowline, scs_fn, scs_path, 
                                             figures_out_path, plot_results, verbose)
         plt.close()
 
